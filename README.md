@@ -27,6 +27,6 @@ displayPost.exe http://192.168.2.195:8080/ 30 1 90 75
 可以使用adb的端口转发，左边是电脑上的端口，右边是设备上的端口，然后上位机连接电脑的端口
 ```
 adb forward tcp:18880 tcp:8880
-loopbackPost.exe 127.0.0.1:18880
+displayPost.exe 127.0.0.1:18880
 ```
 
