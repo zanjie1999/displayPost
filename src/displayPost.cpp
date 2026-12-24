@@ -1,5 +1,7 @@
 #define NOMINMAX
 
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
 #include <winhttp.h>
 #include <gdiplus.h>
@@ -16,7 +18,9 @@
 #include <cwchar>
 #include <iostream>
 #include <limits>
+#include <mutex>
 #include <regex>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -29,6 +33,16 @@
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "d3d11.lib")
 #pragma comment(lib, "dxgi.lib")
+#pragma comment(lib, "ws2_32.lib")
+
+// adb 转发模式下本次创建的本机端口，退出时逐一清理。
+static std::vector<unsigned short> gAdbForwardedPorts;
+static std::mutex gAdbForwardsMutex;
+// adb 探测时已经取到的 fbinfo，交给 ReadFbInfo 复用，避免重复请求。
+static std::string gAdbFbInfoBody;
+// 来自 adb 转发的地址，锁定端口不做 8080/8880 回退。
+static bool gAdbForwardActive = false;
+static std::wstring gAdbResolvedUrl;
 
 struct Fb {
     int w = 0;
@@ -172,7 +186,15 @@ static bool Crack(const std::wstring& input, Url& out) {
     return true;
 }
 
+static std::wstring LowerAscii(const std::wstring& text);
+static std::wstring TrimSpec(const std::wstring& text);
+
 static std::wstring NormalizeUrl(std::wstring url) {
+    const std::wstring lower = LowerAscii(TrimSpec(url));
+    if (lower == L"adb" || lower == L"usb") {
+        return lower;
+    }
+
     if (url.size() < 7 ||
         (_wcsnicmp(url.c_str(), L"http://", 7) != 0 &&
          (url.size() < 8 ||
@@ -468,6 +490,12 @@ static Fb ParseFbInfo(const std::string& json) {
 }
 
 static Fb ReadFbInfo(Url& parts) {
+    if (!gAdbFbInfoBody.empty()) {
+        const std::string cached = gAdbFbInfoBody;
+        gAdbFbInfoBody.clear();
+        return ParseFbInfo(cached);
+    }
+
     for (;;) {
         try {
             return ParseFbInfo(HttpGet(parts, L"/fbinfo"));
@@ -479,6 +507,372 @@ static Fb ReadFbInfo(Url& parts) {
                        << L"trying port " << parts.port << L".\n";
         }
     }
+}
+
+static std::wstring LowerAscii(const std::wstring& text) {
+    std::wstring out = text;
+    for (wchar_t& c : out) {
+        if (c >= L'A' && c <= L'Z') {
+            c = static_cast<wchar_t>(c - L'A' + L'a');
+        }
+    }
+    return out;
+}
+
+static std::wstring TrimSpec(const std::wstring& text) {
+    const size_t begin = text.find_first_not_of(L" \t\r\n");
+    if (begin == std::wstring::npos) {
+        return L"";
+    }
+    const size_t end = text.find_last_not_of(L" \t\r\n");
+    return text.substr(begin, end - begin + 1);
+}
+
+static int FailAndWaitForKey(const wchar_t* message) {
+    std::wcerr << message;
+    std::wcout << L"Press any key to exit...";
+    _getch();
+    return 1;
+}
+
+// Windows 版 adb 输出使用系统本地代码页（如 GBK），不是 UTF-8。
+static std::wstring LocalToWide(const std::string& text) {
+    if (text.empty()) {
+        return L"";
+    }
+    const int len = MultiByteToWideChar(
+        CP_ACP,
+        0,
+        text.data(),
+        static_cast<int>(text.size()),
+        nullptr,
+        0);
+    if (len <= 0) {
+        return L"";
+    }
+    std::wstring out(static_cast<size_t>(len), L'\0');
+    MultiByteToWideChar(
+        CP_ACP,
+        0,
+        text.data(),
+        static_cast<int>(text.size()),
+        &out[0],
+        len);
+    return out;
+}
+
+struct AdbRunResult {
+    bool launched = false;
+    DWORD exitCode = 1;
+    std::string output;
+};
+
+// 运行 adb 并读取输出。stdout 与 stderr 合并到同一管道，
+// 用 PeekNamedPipe 轮询避免 adb server 继承句柄导致 ReadFile 卡住。
+static AdbRunResult RunAdb(const std::wstring& args,
+                           DWORD timeoutMs = 10000) {
+    AdbRunResult result;
+
+    HANDLE readPipe = nullptr;
+    HANDLE writePipe = nullptr;
+    SECURITY_ATTRIBUTES sa{};
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+    sa.lpSecurityDescriptor = nullptr;
+
+    if (!CreatePipe(&readPipe, &writePipe, &sa, 0)) {
+        return result;
+    }
+    if (!SetHandleInformation(readPipe, HANDLE_FLAG_INHERIT, 0)) {
+        CloseHandle(readPipe);
+        CloseHandle(writePipe);
+        return result;
+    }
+
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    si.hStdOutput = writePipe;
+    si.hStdError = writePipe;
+    si.hStdInput = nullptr;
+
+    PROCESS_INFORMATION pi{};
+    std::wstring commandLine = L"adb " + args;
+
+    if (!CreateProcessW(
+            nullptr,
+            &commandLine[0],
+            nullptr,
+            nullptr,
+            TRUE,
+            DETACHED_PROCESS,
+            nullptr,
+            nullptr,
+            &si,
+            &pi)) {
+        CloseHandle(readPipe);
+        CloseHandle(writePipe);
+        return result;
+    }
+
+    CloseHandle(writePipe);
+    result.launched = true;
+
+    const auto deadline =
+        std::chrono::steady_clock::now() +
+        std::chrono::milliseconds(timeoutMs);
+
+    for (;;) {
+        DWORD available = 0;
+        if (PeekNamedPipe(
+                readPipe, nullptr, 0, nullptr, &available, nullptr) &&
+            available > 0) {
+            std::vector<char> buffer(available);
+            DWORD read = 0;
+            if (ReadFile(
+                    readPipe,
+                    buffer.data(),
+                    static_cast<DWORD>(buffer.size()),
+                    &read,
+                    nullptr) &&
+                read > 0) {
+                result.output.append(buffer.data(), read);
+            }
+        }
+
+        if (WaitForSingleObject(pi.hProcess, 0) == WAIT_OBJECT_0) {
+            for (;;) {
+                DWORD left = 0;
+                if (!PeekNamedPipe(
+                        readPipe, nullptr, 0, nullptr, &left, nullptr) ||
+                    left == 0) {
+                    break;
+                }
+                std::vector<char> buffer(left);
+                DWORD read = 0;
+                if (!ReadFile(
+                        readPipe,
+                        buffer.data(),
+                        static_cast<DWORD>(buffer.size()),
+                        &read,
+                        nullptr) ||
+                    read == 0) {
+                    break;
+                }
+                result.output.append(buffer.data(), read);
+            }
+            break;
+        }
+
+        if (std::chrono::steady_clock::now() >= deadline) {
+            TerminateProcess(pi.hProcess, 1);
+            WaitForSingleObject(pi.hProcess, 1000);
+            break;
+        }
+
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+
+    DWORD exitCode = 1;
+    if (GetExitCodeProcess(pi.hProcess, &exitCode)) {
+        result.exitCode = exitCode;
+    }
+
+    CloseHandle(readPipe);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return result;
+}
+
+static bool AllocateLocalPort(unsigned short& port) {
+    WSAData wsa{};
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+        return false;
+    }
+
+    SOCKET sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (sock == INVALID_SOCKET) {
+        WSACleanup();
+        return false;
+    }
+
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+
+    bool ok = bind(sock, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0;
+    if (ok) {
+        int addrLen = sizeof(addr);
+        ok = getsockname(
+                 sock,
+                 reinterpret_cast<sockaddr*>(&addr),
+                 &addrLen) == 0;
+        if (ok) {
+            port = ntohs(addr.sin_port);
+        }
+    }
+
+    closesocket(sock);
+    WSACleanup();
+    return ok;
+}
+
+static bool AdbForward(const std::wstring& serial,
+                       unsigned short localPort,
+                       int remotePort) {
+    // 只有一台设备时不带 -s，避开 adb 对特殊序列号的匹配问题。
+    const std::wstring target =
+        serial.empty() ? L"" : (L"-s " + serial + L" ");
+    const std::wstring args =
+        target + L"forward tcp:" + std::to_wstring(localPort) +
+        L" tcp:" + std::to_wstring(remotePort);
+    const AdbRunResult result = RunAdb(args);
+    return result.launched && result.exitCode == 0;
+}
+
+static void AdbRemoveForward(unsigned short localPort) {
+    RunAdb(L"forward --remove tcp:" + std::to_wstring(localPort), 1500);
+}
+
+static void CleanupAdbForwards() {
+    std::lock_guard<std::mutex> lock(gAdbForwardsMutex);
+    for (unsigned short port : gAdbForwardedPorts) {
+        AdbRemoveForward(port);
+    }
+    gAdbForwardedPorts.clear();
+}
+
+static BOOL WINAPI ConsoleHandler(DWORD type) {
+    switch (type) {
+    case CTRL_C_EVENT:
+    case CTRL_BREAK_EVENT:
+        CleanupAdbForwards();
+        // 恢复默认处理，让 Ctrl+C 正常终止进程。
+        SetConsoleCtrlHandler(nullptr, TRUE);
+        return FALSE;
+    case CTRL_CLOSE_EVENT:
+    case CTRL_LOGOFF_EVENT:
+    case CTRL_SHUTDOWN_EVENT:
+        // 点窗口 X 时进程不会回到 wmain 收尾，必须在这里同步回收转发。
+        CleanupAdbForwards();
+        return TRUE;
+    default:
+        return FALSE;
+    }
+}
+
+struct AdbForwardGuard {
+    ~AdbForwardGuard() {
+        CleanupAdbForwards();
+    }
+};
+
+static std::vector<std::wstring> ParseAdbDevices(const std::string& output) {
+    std::vector<std::wstring> serials;
+    size_t pos = 0;
+    bool firstLine = true;
+
+    while (pos < output.size()) {
+        size_t end = output.find('\n', pos);
+        if (end == std::string::npos) {
+            end = output.size();
+        }
+        std::string line = output.substr(pos, end - pos);
+        if (!line.empty() && line.back() == '\r') {
+            line.pop_back();
+        }
+        pos = end + 1;
+
+        if (firstLine) {
+            firstLine = false;
+            if (line.rfind("List of devices attached", 0) == 0) {
+                continue;
+            }
+        }
+
+        std::istringstream fields(line);
+        std::string serial;
+        std::string state;
+        if (!(fields >> serial >> state)) {
+            continue;
+        }
+        if (state != "device") {
+            continue;
+        }
+        serials.push_back(LocalToWide(serial));
+    }
+
+    return serials;
+}
+
+// 输入 adb / usb 时，为第一台探测成功的设备建立端口转发并返回本机地址。
+// 8880 要求 /fbinfo 含 Android display；8080/80 有 fbinfo 响应即可。
+// 返回空串表示失败（已提示并等待任意键）。
+static std::wstring ExpandAdbUrl() {
+    const AdbRunResult devices = RunAdb(L"devices -l");
+    if (!devices.launched) {
+        FailAndWaitForKey(
+            L"adb not found. Put adb.exe in PATH or next to this program.\n");
+        return L"";
+    }
+
+    const std::vector<std::wstring> serials = ParseAdbDevices(devices.output);
+    if (serials.empty()) {
+        FailAndWaitForKey(L"No adb device available.\n");
+        return L"";
+    }
+
+    const int remotePorts[] = {8880, 8080, 80};
+    const bool singleDevice = serials.size() == 1;
+
+    for (const std::wstring& serial : serials) {
+        const std::wstring target = singleDevice ? L"" : serial;
+        for (int remotePort : remotePorts) {
+            unsigned short localPort = 0;
+            if (!AllocateLocalPort(localPort) ||
+                !AdbForward(target, localPort, remotePort)) {
+                continue;
+            }
+
+            Url probe;
+            probe.host = L"127.0.0.1";
+            probe.port = localPort;
+            probe.portSpecified = true;
+            probe.portLocked = true;
+
+            std::string body;
+            try {
+                body = HttpGet(probe, L"/fbinfo");
+            } catch (const std::exception&) {
+                AdbRemoveForward(localPort);
+                continue;
+            }
+
+            if (remotePort == 8880 &&
+                body.find("Android display") == std::string::npos) {
+                AdbRemoveForward(localPort);
+                continue;
+            }
+
+            {
+                std::lock_guard<std::mutex> lock(gAdbForwardsMutex);
+                gAdbForwardedPorts.push_back(localPort);
+            }
+            gAdbFbInfoBody = body;
+            gAdbForwardActive = true;
+            std::wcout << L"[adb] "
+                       << (singleDevice ? L"<single device>" : serial)
+                       << L" -> 127.0.0.1:" << localPort
+                       << L" (remote " << remotePort << L")\n";
+            return L"127.0.0.1:" + std::to_wstring(localPort);
+        }
+    }
+
+    CleanupAdbForwards();
+    FailAndWaitForKey(L"No adb device with a usable fbinfo port.\n");
+    return L"";
 }
 
 struct MonitorInfo {
@@ -1505,6 +1899,11 @@ int wmain(
     int argc,
     wchar_t** argv) {
 
+    AdbForwardGuard adbGuard;
+    static const bool consoleHandlerRegistered =
+        SetConsoleCtrlHandler(ConsoleHandler, TRUE) != FALSE;
+    (void)consoleHandlerRegistered;
+
     if (!SetProcessDpiAwarenessContext(
             DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)) {
         SetProcessDPIAware();
@@ -1642,10 +2041,23 @@ int wmain(
         }
 
         try {
-        const std::wstring url = NormalizeUrl(argv[1]);
+        std::wstring url = NormalizeUrl(argv[1]);
+        const std::wstring lowerUrl = LowerAscii(TrimSpec(url));
+        if (lowerUrl == L"adb" || lowerUrl == L"usb") {
+            const std::wstring expanded = ExpandAdbUrl();
+            if (expanded.empty()) {
+                return 1;
+            }
+            gAdbResolvedUrl = expanded;
+            argv[1] = const_cast<wchar_t*>(gAdbResolvedUrl.c_str());
+            url = gAdbResolvedUrl;
+        }
         Url activeUrl;
         if (!Crack(url, activeUrl)) {
             throw std::runtime_error("bad URL");
+        }
+        if (gAdbForwardActive) {
+            activeUrl.portLocked = true;
         }
 
         const uint64_t fps =
